@@ -56,13 +56,17 @@ void {{func_name}}(void* out_ptr,
     constexpr int head_size = {{head_size}};
     constexpr int PARTITION_SIZE = {{partition_size}};
     constexpr bool LOGITS_SOFT_CAP_ENABLED = {{"true" if logits_soft_cap_enabled else "false"}};
+    constexpr bool IS_CAUSAL = {{"true" if is_causal else "false"}};
     constexpr int gqa_ratio = {{gqa_ratio}};
     assert(num_heads % num_kv_heads == 0);
     
+    // Stage2 (reduce kernel) reads workspace at (seq_idx * MTP + mtp) layout,
+    // so workspace must hold num_seqs * MTP entries (not just num_seqs).
+    constexpr int MTP = {{mtp}};
     float* exp_sums_ptr   = reinterpret_cast<float*>(workspace_buffer);
-    float* max_logits_ptr = exp_sums_ptr + (num_seqs * num_heads * max_num_partitions);
+    float* max_logits_ptr = exp_sums_ptr + ((long long)num_seqs * MTP * num_heads * max_num_partitions);
     {{dtype}}* tmp_out_ptr =
-        reinterpret_cast<{{dtype}}*>(max_logits_ptr + (num_seqs * num_heads * max_num_partitions));
+        reinterpret_cast<{{dtype}}*>(max_logits_ptr + ((long long)num_seqs * MTP * num_heads * max_num_partitions));
 
     const float logits_soft_cap_rcp = (LOGITS_SOFT_CAP_ENABLED ? 1.f / logits_soft_cap : 0.f);
     ck_tile::ComposedAttention<LOGITS_SOFT_CAP_ENABLED * ck_tile::LOGITS_SOFT_CAP> variant;
@@ -73,7 +77,7 @@ void {{func_name}}(void* out_ptr,
  
     paged_attention_ll4mi_QKV_mfma16_kernel<VERSION_ID,
                                             {{dtype}},                       
-                                            {{kv_dtype}},                            
+                                            {{kv_dtype}},                           
                                             {% if fp8_kv_dtype == 'auto' %}
                                             vllm::Fp8KVCacheDataType::kAuto,
                                             {% else %}
@@ -81,10 +85,13 @@ void {{func_name}}(void* out_ptr,
                                             {% endif %}                 
                                             {{block_size}},              
                                             head_size,               
-                                            NTHR,                    
+                                            NTHR,                   
                                             {{"true" if alibi_enabled else "false"}},          
                                             gqa_ratio,
-                                            {{mtp}}>               
+                                            {{mtp}},
+                                            decltype(variant),
+                                            false,  // SLIDING_WINDOW_ENABLED
+                                            IS_CAUSAL>               
     <<<grid, block, 0, reinterpret_cast<hipStream_t>(stream)>>>(reinterpret_cast<{{dtype}}*>(query_ptr),                      
                                     reinterpret_cast<{{kv_dtype}}*>(key_cache_ptr),                  
                                     reinterpret_cast<{{kv_dtype}}*>(value_cache_ptr),                
@@ -110,13 +117,13 @@ void {{func_name}}(void* out_ptr,
     dim3 reduce_grid(num_heads, num_seqs, {{mtp}});
     dim3 reduce_block(head_size);
     paged_attention_ll4mi_reduce_kernel<{{dtype}}, {{out_dtype}}, head_size, head_size, PARTITION_SIZE, {{npar_loops}}, {{"true" if block_size>1 else "false"}}> 
-    <<<reduce_grid, reduce_block, 0, reinterpret_cast<hipStream_t>(stream)>>>(reinterpret_cast<{{out_dtype}}*>(out_ptr),                                        
-                                                                              exp_sums_ptr,        
-                                                                              max_logits_ptr,                                 
-                                                                              tmp_out_ptr,                                   
+    <<<reduce_grid, reduce_block, 0, reinterpret_cast<hipStream_t>(stream)>>>(reinterpret_cast<{{out_dtype}}*>(out_ptr),                                       
+                                                                              exp_sums_ptr,       
+                                                                              max_logits_ptr,                                
+                                                                              tmp_out_ptr,                                  
                                                                               kv_indptr_ptr,                                 
-                                                                              kv_last_page_lens_ptr,                         
-                                                                              {{block_size}},                                    
+                                                                              kv_last_page_lens_ptr,                        
+                                                                              {{block_size}},                                   
                                                                               max_num_partitions,                            
                                                                               fp8_out_scale_ptr);
                                     

@@ -511,6 +511,8 @@ def paged_attention_ragged(
     fp8_out_scale: Optional[torch.Tensor] = None,
     partition_size: int = 256,
     mtp: int = 1,
+    q_scale: Optional[torch.Tensor] = None,
+    is_causal: bool = False,
 ) -> torch.Tensor:
     paged_attention_ragged_core(
         out,
@@ -533,6 +535,8 @@ def paged_attention_ragged(
         fp8_out_scale,
         partition_size,
         mtp,
+        q_scale,
+        is_causal,
     )
     return out
 

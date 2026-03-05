@@ -12,7 +12,8 @@ template <typename scalar_t,
           int GQA_RATIO,
           int MTP,
           typename AttentionVariant,
-          bool SLIDING_WINDOW_ENABLED>
+          bool SLIDING_WINDOW_ENABLED,
+          bool IS_CAUSAL = false>
 __inline__ __device__ void
 _paged_attention_kernel(const int* block_table_seq,
                         const int64_t query_loc,
@@ -55,9 +56,11 @@ _paged_attention_kernel(const int* block_table_seq,
 
     const int max_num_partitions         = gridDim.y;
     constexpr int MAX_ELEMENTS_PER_QUERY = DIVIDE_ROUND_UP(16, GQA_RATIO);
-    constexpr int MTP_PER_THREAD         = DIVIDE_ROUND_UP(MTP, MAX_ELEMENTS_PER_QUERY);
-
-    constexpr int MTP_PARALLEL_THREADS   = MTP / MTP_PER_THREAD;
+    // Force MTP_PARALLEL_THREADS=1: all warps cooperate on all MTP query tokens.
+    // MTP_PARALLEL_THREADS>1 is broken: it assigns different K-token ranges to different warp
+    // groups for different Q tokens, causing incomplete K coverage per Q token.
+    constexpr int MTP_PER_THREAD         = MTP;
+    constexpr int MTP_PARALLEL_THREADS   = 1;
     constexpr int GQA_RATIO_LOOP         = DIVIDE_ROUND_UP(GQA_RATIO, 16);
     constexpr int GQA_RATIO_PER_LOOP     = GQA_RATIO / GQA_RATIO_LOOP;
     constexpr int GQA_RATIO_MTP_PARALLEL = GQA_RATIO_PER_LOOP * MTP_PARALLEL_THREADS;
@@ -95,9 +98,10 @@ _paged_attention_kernel(const int* block_table_seq,
     const int wg_start_kv_head_idx = kv_head_idx;
     const int total_num_heads      = gridDim.z * GQA_RATIO;
 
-    /// NOTICE: We don't support mask for this kernel, so just use a placeholder type/object here.
-    using Mask = ck_tile::SimplifiedGenericAttentionMask</*IsMasking=*/false>;
-    const Mask mask{/*seqlen_q=*/1, /*seqlen_k=*/context_len};
+    /// Mask support: IS_CAUSAL enables causal masking for multi-token queries (MTP > 1)
+    /// For causal attention, each query token i can only attend to KV positions < context_len - MTP + i + 1
+    using Mask = ck_tile::SimplifiedGenericAttentionMask<IS_CAUSAL>;
+    const Mask mask{/*seqlen_q=*/MTP, /*seqlen_k=*/context_len};
 
     // for QK mfma, tokens in multiples of TOKENS_PER_WARP are spread across warps
     // each mfma takes QH16xT16x16HE across warp
@@ -462,7 +466,38 @@ _paged_attention_kernel(const int* block_table_seq,
             }
         }
     }
-    // apply soft-capping to logits
+    // apply causal mask for multi-token queries (MTP > 1)
+    // For causal attention, query token q_idx (0 to MTP-1) can only attend to
+    // KV positions < context_len - MTP + q_idx + 1
+    // This ensures draft tokens at the end of sequence maintain causal ordering
+    if constexpr(IS_CAUSAL && MTP > 1)
+    {
+        for(int token_depth = 0; token_depth < TLOOP; token_depth++)
+        {
+            const int local_token_idx = qkout_token_idx + token_depth * 16;
+            // global KV token position
+            const int kglobal_token_idx = partition_start_token_idx + local_token_idx;
+            for(int mtp = 0; mtp < mtp_loop; mtp++)
+            {
+                // Q token index (0 to MTP-1)
+                const int q_idx = warp_mtp_idx + mtp * MTP_PARALLEL_THREADS;
+                // Causal mask: Q token q_idx can attend to KV < context_len - MTP + q_idx + 1
+                const int causal_limit = context_len - MTP + q_idx + 1;
+                for(int gqa_ratio_loop = 0; gqa_ratio_loop < GQA_RATIO_LOOP; gqa_ratio_loop++)
+                {
+                    for(int i = 0; i < 4; i++)
+                    {
+                        float tmp = d_out[gqa_ratio_loop][mtp][token_depth][i];
+                        // Mask out positions beyond causal limit
+                        if(kglobal_token_idx + i >= causal_limit)
+                            tmp = -FLT_MAX;
+                        d_out[gqa_ratio_loop][mtp][token_depth][i] = tmp;
+                    }
+                }
+            }
+        }
+    }
+    // apply soft-capping to logits (first kernel)
     for(int token_depth = 0; token_depth < TLOOP; token_depth++)
     {
         for(int mtp = 0; mtp < mtp_loop; mtp++)
@@ -658,7 +693,7 @@ _paged_attention_kernel(const int* block_table_seq,
             {
                 const int qhead_idx = lane16id + gqa_ratio_loop * GQA_RATIO_PER_LOOP;
                 const int64_t offset =
-                    static_cast<int64_t>(seq_idx + mtp * MTP_PARALLEL_THREADS) *
+                    static_cast<int64_t>(seq_idx * MTP + mtp) *
                         static_cast<int64_t>(total_num_heads) *
                         static_cast<int64_t>(max_num_partitions) +
                     (static_cast<int64_t>(wg_start_head_idx) + static_cast<int64_t>(qhead_idx)) *
@@ -863,7 +898,7 @@ _paged_attention_kernel(const int* block_table_seq,
                             static_cast<int64_t>(HEAD_SIZE * max_num_partitions);
 
                         scalar_t* out_ptr = out +
-                                            (seq_idx + mtp * MTP_PARALLEL_THREADS) *
+                                            (seq_idx * MTP + mtp) *
                                                 total_num_heads * hsz_maxp_mult +
                                             partition_idx * HEAD_SIZE;
                         for(int h = 0; h < GQA_RATIO4; h++)
@@ -1130,7 +1165,8 @@ template <typename scalar_t,
           int GQA_RATIO,
           int MTP,
           typename AttentionVariant,
-          bool SLIDING_WINDOW_ENABLED>
+          bool SLIDING_WINDOW_ENABLED,
+          bool IS_CAUSAL = false>
 __inline__ __device__ void _paged_attention_kernel_EXPERIMENTAL(
     const int* block_table_seq,
     const int64_t query_loc,
@@ -1172,10 +1208,11 @@ __inline__ __device__ void _paged_attention_kernel_EXPERIMENTAL(
     const int rowid                  = laneid / 16;
 
     const int max_num_partitions         = gridDim.y;
-    constexpr int MAX_ELEMENTS_PER_QUERY = DIVIDE_ROUND_UP(16, GQA_RATIO);
-    constexpr int MTP_PER_THREAD         = DIVIDE_ROUND_UP(MTP, MAX_ELEMENTS_PER_QUERY);
-
-    constexpr int MTP_PARALLEL_THREADS   = MTP / MTP_PER_THREAD;
+    // Force MTP_PARALLEL_THREADS=1: all warps cooperate on all MTP query tokens.
+    // MTP_PARALLEL_THREADS>1 is broken: it assigns different K-token ranges to different warp
+    // groups for different Q tokens, causing incomplete K coverage per Q token.
+    constexpr int MTP_PER_THREAD         = MTP;
+    constexpr int MTP_PARALLEL_THREADS   = 1;
     constexpr int GQA_RATIO_LOOP         = DIVIDE_ROUND_UP(GQA_RATIO, 16);
     constexpr int GQA_RATIO_PER_LOOP     = GQA_RATIO / GQA_RATIO_LOOP;
     constexpr int GQA_RATIO_MTP_PARALLEL = GQA_RATIO_PER_LOOP * MTP_PARALLEL_THREADS;
@@ -1229,9 +1266,10 @@ __inline__ __device__ void _paged_attention_kernel_EXPERIMENTAL(
         HEAD_SIZE /
         CONTIGUOUS_KV_ELEMS_16B_LOAD; // if HEAD_SIZE=128, bf16 --> 16 threads load 1 token
 
-    /// NOTICE: We don't support mask for this kernel, so just use a placeholder type/object here.
-    using Mask = ck_tile::SimplifiedGenericAttentionMask</*IsMasking=*/false>;
-    const Mask mask{/*seqlen_q=*/1, /*seqlen_k=*/context_len};
+    /// Mask support: IS_CAUSAL enables causal masking for multi-token queries (MTP > 1)
+    /// For causal attention, each query token i can only attend to KV positions < context_len - MTP + i + 1
+    using Mask = ck_tile::SimplifiedGenericAttentionMask<IS_CAUSAL>;
+    const Mask mask{/*seqlen_q=*/MTP, /*seqlen_k=*/context_len};
 
     // Jacob: for QK mfma, tokens in multiples of TOKEN_PER_WG are loaded in each iteration
     // each mfma takes 16(KToken)x16(QHead)x32(out of HEAD_SIZE) across warp
@@ -1687,7 +1725,38 @@ __inline__ __device__ void _paged_attention_kernel_EXPERIMENTAL(
             }
         }
     }
-    // apply soft-capping to logits
+    // apply causal mask for multi-token queries (MTP > 1)
+    // For causal attention, query token q_idx (0 to MTP-1) can only attend to
+    // KV positions < context_len - MTP + q_idx + 1
+    // This ensures draft tokens at the end of sequence maintain causal ordering
+    if constexpr(IS_CAUSAL && MTP > 1)
+    {
+        for(int token_depth = 0; token_depth < TLOOP; token_depth++)
+        {
+            const int local_token_idx = qkout_token_idx + token_depth * 16;
+            // global KV token position
+            const int kglobal_token_idx = partition_start_token_idx + local_token_idx;
+            for(int mtp = 0; mtp < mtp_loop; mtp++)
+            {
+                // Q token index (0 to MTP-1)
+                const int q_idx = warp_mtp_idx + mtp * MTP_PARALLEL_THREADS;
+                // Causal mask: Q token q_idx can attend to KV < context_len - MTP + q_idx + 1
+                const int causal_limit = context_len - MTP + q_idx + 1;
+                for(int gqa_ratio_loop = 0; gqa_ratio_loop < GQA_RATIO_LOOP; gqa_ratio_loop++)
+                {
+                    for(int i = 0; i < 4; i++)
+                    {
+                        float tmp = d_out[gqa_ratio_loop][mtp][token_depth][i];
+                        // Mask out positions beyond causal limit
+                        if(kglobal_token_idx + i >= causal_limit)
+                            tmp = -FLT_MAX;
+                        d_out[gqa_ratio_loop][mtp][token_depth][i] = tmp;
+                    }
+                }
+            }
+        }
+    }
+    // apply soft-capping to logits (EXPERIMENTAL kernel)
     for(int token_depth = 0; token_depth < TLOOP; token_depth++)
     {
         for(int mtp = 0; mtp < mtp_loop; mtp++)
@@ -1909,7 +1978,7 @@ __inline__ __device__ void _paged_attention_kernel_EXPERIMENTAL(
             {
                 const int qhead_idx = lane16id + gqa_ratio_loop * GQA_RATIO_PER_LOOP;
                 const int64_t offset =
-                    static_cast<int64_t>(seq_idx + mtp * MTP_PARALLEL_THREADS) *
+                    static_cast<int64_t>(seq_idx * MTP + mtp) *
                         static_cast<int64_t>(total_num_heads) *
                         static_cast<int64_t>(max_num_partitions) +
                     (static_cast<int64_t>(wg_start_head_idx) + static_cast<int64_t>(qhead_idx)) *
@@ -2230,7 +2299,7 @@ __inline__ __device__ void _paged_attention_kernel_EXPERIMENTAL(
                             static_cast<int64_t>(HEAD_SIZE * max_num_partitions);
 
                         scalar_t* out_ptr = out +
-                                            (seq_idx + mtp * MTP_PARALLEL_THREADS) *
+                                            (seq_idx * MTP + mtp) *
                                                 total_num_heads * hsz_maxp_mult +
                                             partition_idx * HEAD_SIZE;
                         for(int h = 0; h < GQA_RATIO4; h++)

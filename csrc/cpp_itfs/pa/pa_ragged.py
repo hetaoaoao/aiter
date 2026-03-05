@@ -22,6 +22,7 @@ def compile(
     partition_size: int = 256,
     mtp: int = 1,
     logits_soft_cap_enabled: bool = False,
+    is_causal: bool = False,
     func_name: str = None,
 ):
     import os
@@ -56,6 +57,7 @@ def compile(
         mtp=mtp,
         alibi_enabled=alibi_enabled,
         logits_soft_cap_enabled=logits_soft_cap_enabled,
+        is_causal=is_causal,
         func_name=func_name,
         # choice: [GOLDEN, EXPERIMENTAL]. Classify original kernel and experimental kernel
         version=version,
@@ -84,6 +86,7 @@ def paged_attention_ragged(
     partition_size=256,
     mtp=1,
     q_scale=None,
+    is_causal=False,
 ):
     import torch
     from csrc.cpp_itfs.torch_utils import torch_to_c_types
@@ -118,7 +121,7 @@ def paged_attention_ragged(
         raise ValueError(f"Unsupported data type: {out.dtype}")
 
     num_kv_heads = key_cache.size(1) if kv_cache_layout == "HND" else key_cache.size(2)
-    num_seqs = query.size(0)
+    num_seqs = query.size(0) // mtp
     num_heads = query.size(1)
     head_size = query.size(2)
     q_stride = query.stride(0)
@@ -144,6 +147,7 @@ def paged_attention_ragged(
         partition_size,
         mtp,
         bool(logits_soft_cap),
+        is_causal,
     )
 
     alibi_slopes_ptr = (

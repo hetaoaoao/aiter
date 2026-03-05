@@ -38,7 +38,9 @@ template <int VERSION_ID,
           bool ALIBI_ENABLED,
           int GQA_RATIO,
           int MTP,
-          typename AttentionVariant>
+          typename AttentionVariant,
+          bool SLIDING_WINDOW_ENABLED = false,
+          bool IS_CAUSAL = false>
 __global__ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
     const scalar_t* __restrict__ q,      // [num_seqs, num_heads, head_size]
     const cache_t* __restrict__ k_cache, // [num_blocks, block_size, num_kv_heads,
@@ -93,12 +95,12 @@ __global__ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_
 
     if constexpr (VERSION_ID == 0) // 0: GOLDEN VERSION
     {
-        _paged_attention_kernel<scalar_t, cache_t, KV_DTYPE, BLOCK_SIZE, HEAD_SIZE, NUM_THREADS, ALIBI_ENABLED, GQA_RATIO, MTP, AttentionVariant, false>
+        _paged_attention_kernel<scalar_t, cache_t, KV_DTYPE, BLOCK_SIZE, HEAD_SIZE, NUM_THREADS, ALIBI_ENABLED, GQA_RATIO, MTP, AttentionVariant, SLIDING_WINDOW_ENABLED, IS_CAUSAL>
         (block_table_seq, query_loc, context_len, partition_start_token_idx, q, k_cache, v_cache, scale, alibi_slopes, q_stride, kv_block_stride, kv_head_stride, kv_seq_stride, exp_sums, max_logits, out, logits_soft_cap, logits_soft_cap_rcp, q_scale_ptr, k_scale_ptr, v_scale_ptr, variant, 0);
     }
     else // Experimental VERSION: head_dim 128
     {
-        _paged_attention_kernel_EXPERIMENTAL<scalar_t, cache_t, KV_DTYPE, BLOCK_SIZE, HEAD_SIZE, NUM_THREADS, ALIBI_ENABLED, GQA_RATIO, MTP, AttentionVariant, false>
+        _paged_attention_kernel_EXPERIMENTAL<scalar_t, cache_t, KV_DTYPE, BLOCK_SIZE, HEAD_SIZE, NUM_THREADS, ALIBI_ENABLED, GQA_RATIO, MTP, AttentionVariant, SLIDING_WINDOW_ENABLED, IS_CAUSAL>
         (block_table_seq, query_loc, context_len, partition_start_token_idx, q, k_cache, v_cache, scale, alibi_slopes, q_stride, kv_block_stride, kv_head_stride, kv_seq_stride, exp_sums, max_logits, out, logits_soft_cap, logits_soft_cap_rcp, q_scale_ptr, k_scale_ptr, v_scale_ptr, variant, 0);
     }
 }
@@ -156,7 +158,9 @@ template <int VERSION_ID,
           bool ALIBI_ENABLED,
           int GQA_RATIO,
           int MTP,
-          typename AttentionVariant>
+          typename AttentionVariant,
+          bool SLIDING_WINDOW_ENABLED = false,
+          bool IS_CAUSAL = false>
 __global__ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_QKV_mfma16_kernel(
     const scalar_t* __restrict__ q,      // [num_seqs, num_heads, head_size]
     const cache_t* __restrict__ k_cache, // [num_blocks, block_size, num_kv_heads,
