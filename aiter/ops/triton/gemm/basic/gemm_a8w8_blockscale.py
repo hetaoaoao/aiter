@@ -88,9 +88,12 @@ def gemm_a8w8_blockscale(
         triton.cdiv(N, w_scale.shape[1])
     )  # scale_block_size_n
 
-    assert (
-        config["GROUP_K"] == config["BLOCK_SIZE_K"]
-    ), "GROUP_K must equal BLOCK_SIZE_K"
+    if config["GROUP_K"] != config["BLOCK_SIZE_K"]:
+        config["BLOCK_SIZE_K"] = config["GROUP_K"]
+        config["NUM_KSPLIT"] = 1
+        config["SPLITK_BLOCK_SIZE"] = K
+        if y_pp is not None:
+            y_pp = None
 
     # grid = (config["NUM_KSPLIT"], triton.cdiv(M, config["BLOCK_SIZE_M"]) * triton.cdiv(N, config["BLOCK_SIZE_N"]),)
     grid = lambda META: (  # noqa: E731
@@ -236,9 +239,12 @@ def gemm_a8w8_blockscale_preshuffle(
         triton.cdiv(N, w_scale.shape[1])
     )  # scale_block_size_n
 
-    assert (
-        config["GROUP_K"] == config["BLOCK_SIZE_K"]
-    ), "GROUP_K must equal BLOCK_SIZE_K"
+    if config["GROUP_K"] != config["BLOCK_SIZE_K"]:
+        config["BLOCK_SIZE_K"] = config["GROUP_K"]
+        config["NUM_KSPLIT"] = 1
+        config["SPLITK_BLOCK_SIZE"] = K
+        if y_pp is not None:
+            y_pp = None
 
     # grid = (config["NUM_KSPLIT"], triton.cdiv(M, config["BLOCK_SIZE_M"]) * triton.cdiv(N, config["BLOCK_SIZE_N"]),)
     grid = lambda META: (  # noqa: E731
